@@ -1,6 +1,7 @@
 # clevo-n960kx-control-center-slop
 
-Замена TUXEDO Control Center для моего ноутбука
+Замена TUXEDO Control Center для моего ноутбука.  
+Есть блютуз поддержка Flydigi BS2 и разбор от ии тут [тык](./BS2.md)
 
 **Зависимости:**  
 - [undervolt](https://github.com/p-fpv/undervolt)  
