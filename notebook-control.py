@@ -97,6 +97,7 @@ class FanController:
     def __init__(self):
         self.fd = None
         self.platform = None
+        self.last_error = None   # last EC read/connect error (repr) or None; polled by the fan thread
         self.connect()
 
     def connect(self):
@@ -106,7 +107,8 @@ class FanController:
                 self.platform = "clevo"
             elif ioctl_read_int32(self.fd, R_HWCHECK_UW) == 1:
                 self.platform = "uniwill"
-        except:
+        except Exception as e:
+            self.last_error = f"connect: {e!r}"
             self.fd = None
             self.platform = None
 
@@ -119,19 +121,25 @@ class FanController:
         if not self.fd:
             return 0, 0
         try:
-            if self.platform == "clevo":
-                cmds = [R_CL_FANINFO1, R_CL_FANINFO2, R_CL_FANINFO3]
-                info = ioctl_read_int32(self.fd, cmds[fan_id])
-                speed = info & 0xff
-                temp = (info >> 16) & 0xff
-                if temp > 127: temp -= 256
-                return round(speed * 100 / 255), temp
-            elif self.platform == "uniwill":
-                speed_cmd = R_UW_FANSPEED if fan_id == 0 else R_UW_FANSPEED2
-                temp_cmd = R_UW_FAN_TEMP if fan_id == 0 else R_UW_FAN_TEMP2
-                return ioctl_read_int32(self.fd, speed_cmd), ioctl_read_int32(self.fd, temp_cmd)
-        except:
-            pass
+            result = self._read_fan_info(fan_id)
+            self.last_error = None
+            return result
+        except Exception as e:
+            self.last_error = f"get_fan_info({fan_id}): {e!r}"
+            return 0, 0
+
+    def _read_fan_info(self, fan_id):
+        if self.platform == "clevo":
+            cmds = [R_CL_FANINFO1, R_CL_FANINFO2, R_CL_FANINFO3]
+            info = ioctl_read_int32(self.fd, cmds[fan_id])
+            speed = info & 0xff
+            temp = (info >> 16) & 0xff
+            if temp > 127: temp -= 256
+            return round(speed * 100 / 255), temp
+        if self.platform == "uniwill":
+            speed_cmd = R_UW_FANSPEED if fan_id == 0 else R_UW_FANSPEED2
+            temp_cmd = R_UW_FAN_TEMP if fan_id == 0 else R_UW_FAN_TEMP2
+            return ioctl_read_int32(self.fd, speed_cmd), ioctl_read_int32(self.fd, temp_cmd)
         return 0, 0
 
     def set_fan_speed(self, fan_id, speed_pct):
@@ -164,7 +172,7 @@ class FanController:
                 ioctl_write_int32(self.fd, W_CL_FANAUTO, 0x0f)
             elif self.platform == "uniwill":
                 fcntl.ioctl(self.fd, W_UW_FANAUTO)
-        except:
+        except Exception:
             pass
 
     def set_manual_mode(self):
@@ -499,7 +507,7 @@ class KeyboardActivityMonitor:
             try:
                 dev = evdev.InputDevice(path)
                 open_devices.append(dev)
-            except:
+            except Exception:
                 pass
 
         if not open_devices:
@@ -520,16 +528,16 @@ class KeyboardActivityMonitor:
                                         if self.activity_callback:
                                             self.activity_callback()
                                         break
-                    except:
+                    except Exception:
                         pass
-            except:
+            except Exception:
                 time.sleep(0.5)
 
         # Close devices
         for dev in open_devices:
             try:
                 dev.close()
-            except:
+            except Exception:
                 pass
 
     def _monitor_raw(self):
@@ -539,7 +547,7 @@ class KeyboardActivityMonitor:
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
                 open_fds.append(fd)
-            except:
+            except Exception:
                 pass
 
         if not open_fds:
@@ -556,15 +564,15 @@ class KeyboardActivityMonitor:
                         self.last_activity_time = time.time()
                         if self.activity_callback:
                             self.activity_callback()
-                    except:
+                    except Exception:
                         pass
-            except:
+            except Exception:
                 time.sleep(0.5)
 
         for fd in open_fds:
             try:
                 os.close(fd)
-            except:
+            except Exception:
                 pass
 
 
@@ -692,7 +700,7 @@ class KeyboardBacklightController:
             if os.path.exists(brightness_path):
                 with open(brightness_path, 'r') as f:
                     return int(f.read().strip())
-        except:
+        except Exception:
             pass
         return 0
 
@@ -726,7 +734,7 @@ class KeyboardBacklightController:
                     values = f.read().strip().split()
                     if len(values) >= 3:
                         return (int(values[0]), int(values[1]), int(values[2]))
-        except:
+        except Exception:
             pass
         return (255, 255, 255)
 
@@ -882,6 +890,7 @@ class NotebookControlApp:
         self._bs2_auto_stop_flag = False  # thread-safe mirror of bs2_auto_stop_var (D-Bus thread)
         self.bs2_last_gear = None  # last gear the device was commanded to (survives reconnect)
         self._fan_temp_cache = None  # (cpu_t, gpu_t, ts) published by the fan thread every ~1 s
+        self._log_throttle_ts = {}   # rate-limited diagnostic log: {key: last_ts}
 
         self.running = True
         self.is_11th_gen = False
@@ -964,7 +973,7 @@ class NotebookControlApp:
             with open('/proc/cpuinfo', 'r') as f:
                 if '11th Gen' in f.read() or 'Tiger Lake' in f.read():
                     self.is_11th_gen = True
-        except:
+        except Exception:
             pass
 
     def create_ui(self):
@@ -1101,7 +1110,7 @@ class NotebookControlApp:
 
         def get_int(var):
             try: return int(var.get())
-            except: return 0
+            except Exception: return 0
 
         core = get_int(self.undervolt_vars['core'])
         if core != 0: cmd.extend(['--core', str(core)])
@@ -1889,7 +1898,7 @@ class NotebookControlApp:
                             if system_brightness != current_setting:
                                 self.kb_vars['brightness'].set(system_brightness)
                                 self.root.after(0, lambda v=system_brightness: self.on_kb_brightness_change(v))
-                except:
+                except Exception:
                     pass
                 time.sleep(2)
 
@@ -2105,7 +2114,7 @@ class NotebookControlApp:
             try:
                 with open(PROFILES_FILE, 'r') as f:
                     profiles = list(json.load(f).keys())
-            except:
+            except Exception:
                 pass
         self.combo_profiles['values'] = profiles
 
@@ -2137,7 +2146,7 @@ class NotebookControlApp:
             try:
                 with open(PROFILES_FILE, 'r') as f:
                     data = json.load(f)
-            except:
+            except Exception:
                 pass
 
         data[name] = {
@@ -2317,11 +2326,24 @@ class NotebookControlApp:
 
     def start_fan_thread(self):
         def loop():
+            last_err = None
             while self.running:
                 try:
                     cpu_speed, cpu_temp = self.fan_controller.get_fan_info(0)
                     gpu_speed, gpu_temp = self.fan_controller.get_fan_info(1)
                     self._fan_temp_cache = (cpu_temp, gpu_temp, time.time())
+
+                    # EC error visibility: log on change (onset + recovery), rate-limited
+                    err = self.fan_controller.last_error
+                    if err != last_err:
+                        last_err = err
+                        if err:
+                            self._log_throttled("fan_ec", f"Fan/EC read error: {err}", 30)
+                        else:
+                            self._log_throttled("fan_ec_ok", "Fan/EC read OK (error cleared)", 0)
+                    if not self.fan_controller.fd:
+                        self._log_throttled("fan_nofd",
+                                            "Fan controller unavailable (no EC device / no permissions)", 600)
 
                     self.fan_labels[0].config(text=f"{cpu_speed}% @ {cpu_temp}°C")
                     self.fan_labels[1].config(text=f"{gpu_speed}% @ {gpu_temp}°C")
@@ -2341,8 +2363,8 @@ class NotebookControlApp:
                                 gpu_speed = self.fan_curve_gpu.get_speed(gpu_temp)
                                 self.fan_controller.set_fan_speed(0, cpu_speed)
                                 self.fan_controller.set_fan_speed(1, gpu_speed)
-                except:
-                    pass
+                except Exception as e:
+                    self._log_throttled("fan_loop", f"Fan Control loop error: {e!r}", 30)
                 time.sleep(1)
 
         threading.Thread(target=loop, daemon=True).start()
@@ -2588,6 +2610,21 @@ class NotebookControlApp:
         except Exception:
             pass
 
+    def _log_throttled(self, key, text, interval=30):
+        """Rate-limited diagnostic log (BS2 tab journal + stderr), thread-safe via the event
+        queue. Keeps 1 Hz EC/fan failures visible without spamming (interval seconds per key;
+        interval=0 → always log)."""
+        now = time.time()
+        ts = self._log_throttle_ts
+        if now - ts.get(key, 0) < interval:
+            return
+        ts[key] = now
+        try:
+            print(f"[fan] {text}", file=sys.stderr)
+        except Exception:
+            pass
+        self._bs2_log_event(f"[fan] {text}")
+
     def bs2_schedule_slot_refresh(self):
         """Slot-cache freshness: re-read gear speeds (cmd 39) shortly after every cmd 38 write."""
         try:
@@ -2684,7 +2721,6 @@ class NotebookControlApp:
         if dev:
             self.bs2_dev_var.set(dev)
             self.bs2.connect(dev)
-        self._bs2_poll_count = 0
         self.bs2_poll()
 
     BS2_RESCAN_SEC = 5   # auto-reconnect: hidraw rescan interval while disconnected
@@ -2796,7 +2832,6 @@ class NotebookControlApp:
                 self.bs2_conn_label.configure(text=f"Подключено: {self.bs2.dev_path}", foreground="green")
             else:
                 self.bs2_conn_label.configure(text="Не подключено", foreground="red")
-            self._bs2_poll_count += 1
             # curve evaluation ~1/s (same cadence as Fan Control), from its temp cache
             now = time.time()
             if now - getattr(self, "_bs2_last_curve", 0) >= 1.0:
@@ -2937,7 +2972,7 @@ class NotebookControlApp:
         if self.fan_controller:
             try:
                 self.fan_controller.set_auto()
-            except:
+            except Exception:
                 pass
             self.fan_controller.disconnect()
         self.root.destroy()
@@ -2969,7 +3004,7 @@ if __name__ == "__main__":
     root = tk.Tk()
     try:
         ttk.Style().theme_use('clam')
-    except:
+    except Exception:
         pass
 
     app = NotebookControlApp(root)
