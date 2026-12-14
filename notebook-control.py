@@ -17,6 +17,7 @@ import fcntl
 import struct
 import glob
 import select
+import signal
 
 # Get original user home (before sudo)
 ORIGINAL_USER = os.environ.get('SUDO_USER', os.environ.get('USER', 'root'))
@@ -205,6 +206,195 @@ class FanCurve:
 # ============================================================================
 # KEYBOARD ACTIVITY MONITOR - Using evdev
 # ============================================================================
+
+# ============================================================================
+# FLYDIGI BS2 COOLER - BT HID via hidraw
+# Protocol recovered from decompiled Flydigi.CoolerSdk (rea workspace, 2025-12-14):
+#   frame: [0x02 reportId][0x5A][0xA5][cmd][len=payload+2][payload...][sum(cmd..payload)&0xFF]
+#   cmd 5  PowerOn       payload -        (wake device from isShutdown state)
+#   cmd 6  FactoryReset  payload -        (restore factory gear map; ACK byte[4]==1)
+#   cmd 8  SetDeviceGear payload [fanMode]            (raw FanMode 1..3)
+#   cmd 38 SetFanMode    payload [fanMode-1, spL, spH]  (WIRE gear = FanMode-1!)
+#   cmd 33 SetFanSpeed   payload [spL, spH]  (ACK OK but IGNORED in gear mode on BS2 firmware)
+#   cmd 34 GetFanSpeed   payload -           (ACK data[4..8] = current/target rpm u16 LE)
+#   cmd 39 GetGearSpeed  payload -        (ACK data[4..10] = Gear1..3 speeds u16 LE)
+#   cmd 13 SetIntelligentStartStop payload [mode] (0=Disabled,1=ImmediateStop,2=DelayedStop; untested)
+#   cmd 35 EnterSmartMode payload -       (FanMode.Smart on device; ExitSmartMode exists)
+#   heartbeat: in-report cmd 0xEF; byte4 flags; data[7..9]=real rpm, data[9..11]=aim rpm
+# Control model on this firmware: speeds are bound to gears —
+#   cmd 8 = switch gear only (uses stored slot speed); cmd 38 = WRITE speed into gear slot + switch.
+# ============================================================================
+
+class Bs2Controller:
+    VENDOR_ID = "37d7"
+    PRODUCT_ID = "1001"
+    IN_REPORT_ID = 0x01
+    OUT_REPORT_ID = 0x02
+    BUF = 24
+
+    def __init__(self):
+        self.fd = None
+        self.dev_path = None
+        self.connected = False
+        self._lock = threading.Lock()
+        self._running = False
+        self._thread = None
+        self.events = []
+        self._events_lock = threading.Lock()
+        self.gear_speeds = {1: 0, 2: 0, 3: 0}
+
+    @staticmethod
+    def find_device():
+        """Find /dev/hidrawN of the BS2 (USB vid:pid path contains 37D7:1001)."""
+        try:
+            nodes = sorted(glob.glob("/sys/class/hidraw/hidraw*"))
+        except Exception:
+            return None
+        for p in nodes:
+            try:
+                real = os.path.realpath(p).lower()
+            except OSError:
+                continue
+            if Bs2Controller.VENDOR_ID in real and Bs2Controller.PRODUCT_ID in real:
+                return "/dev/" + os.path.basename(p)
+        return None
+
+    def connect(self, dev_path=None):
+        with self._lock:
+            self._stop_thread()
+            path = dev_path or self.find_device()
+            if not path or not os.path.exists(path):
+                return False
+            try:
+                self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            except OSError:
+                self.fd = None
+                return False
+            self.dev_path = path
+            self.connected = True
+            self._running = True
+            self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+            self._thread.start()
+            return True
+
+    def disconnect(self):
+        with self._lock:
+            self._stop_thread()
+            if self.fd is not None:
+                try:
+                    os.close(self.fd)
+                except OSError:
+                    pass
+                self.fd = None
+            self.connected = False
+            self.dev_path = None
+
+    def _stop_thread(self):
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+    @staticmethod
+    def build_frame(cmd, payload=b""):
+        arr = [0x5A, 0xA5, cmd & 0xFF, (len(payload) + 2) & 0xFF] + list(payload) + [0xFF]
+        t = 0
+        for n in range(2, len(arr) - 1):
+            t = (t + arr[n]) & 0xFF
+        arr[-1] = t
+        return bytes(arr) + b"\x00" * (Bs2Controller.BUF - len(arr))
+
+    def send(self, cmd, payload=b""):
+        if not self.connected or self.fd is None:
+            return None
+        frame = self.build_frame(cmd, payload)
+        with self._lock:
+            try:
+                os.write(self.fd, bytes([self.OUT_REPORT_ID]) + frame)
+            except OSError:
+                self.connected = False
+                return None
+        return frame
+
+    def power_on(self):
+        return self.send(5)
+
+    def factory_reset(self):
+        return self.send(6)
+
+    def set_device_gear(self, fan_mode):
+        return self.send(8, bytes([fan_mode & 0xFF]))
+
+    def set_fan_mode(self, fan_mode, speed):
+        # wire gear byte = FanMode - 1 (Flydigi.CoolerSdk.SetFanModeCommand)
+        return self.send(38, bytes([(fan_mode - 1) & 0xFF, speed & 0xFF, (speed >> 8) & 0xFF]))
+
+    def get_gear_speeds(self):
+        return self.send(39)
+
+    def drain_events(self):
+        with self._events_lock:
+            ev = self.events
+            self.events = []
+        return ev
+
+    def _push(self, ev):
+        with self._events_lock:
+            self.events.append(ev)
+            if len(self.events) > 200:
+                del self.events[:100]
+
+    def _reader_loop(self):
+        while self._running:
+            try:
+                data = os.read(self.fd, 64)
+            except BlockingIOError:
+                time.sleep(0.05)
+                continue
+            except OSError:
+                self.connected = False
+                self._push({"type": "disconnected"})
+                break
+            self._parse(data)
+
+    def _parse(self, data):
+        off = 1 if data and data[0] == self.IN_REPORT_ID else 0
+        d = data[off:]
+        if len(d) < 3 or d[0] != 0x5A:
+            return
+        cmd = d[2]
+        if cmd == 0xEF and len(d) >= 13:
+            b4, b5, b6 = d[4], d[5], d[6]
+            self._push({
+                "type": "heartbeat",
+                "isShutdown": bool(b4 & 1),
+                "runMode": b4 & 3,
+                "bleConnected": bool(b4 & 8),
+                "usbConnected": bool(b4 & 16),
+                "vbusStatus": (b4 >> 5) & 3,
+                "fanSmartMode": bool(b5 & 1),
+                "ledOn": bool(b6 & 1),
+                "rgbOn": bool(b6 & 4),
+                "realSpeed": d[7] | (d[8] << 8),
+                "aimSpeed": d[9] | (d[10] << 8),
+            })
+        elif cmd == 39 and len(d) >= 12:
+            self.gear_speeds = {
+                1: d[4] | (d[5] << 8),
+                2: d[6] | (d[7] << 8),
+                3: d[8] | (d[9] << 8),
+            }
+            self._push({"type": "gear_speeds",
+                        "gear1": self.gear_speeds[1],
+                        "gear2": self.gear_speeds[2],
+                        "gear3": self.gear_speeds[3]})
+        elif cmd == 34 and len(d) >= 8:
+            self._push({"type": "fan_speed",
+                        "current": d[4] | (d[5] << 8),
+                        "target": d[6] | (d[7] << 8)})
+        elif cmd in (5, 6, 8, 33, 38):
+            self._push({"type": "ack", "cmd": cmd, "ok": len(d) >= 5 and d[4] == 1})
+
 
 class KeyboardActivityMonitor:
     """
@@ -646,7 +836,9 @@ class NotebookControlApp:
             'fan_select': tk.IntVar(value=0),
             'curve_mode': tk.IntVar(value=0),
             'view_mode': tk.IntVar(value=0),
-            'editing_curve': tk.IntVar(value=0)
+            'editing_curve': tk.IntVar(value=0),
+            'temp_limit_on': tk.BooleanVar(value=True),
+            'temp_limit_value': tk.IntVar(value=90)
         }
 
         # Keyboard backlight variables
@@ -680,6 +872,16 @@ class NotebookControlApp:
         self.fan_controller = FanController()
         self.kb_controller = KeyboardBacklightController()
         self.kb_monitor = KeyboardActivityMonitor()
+        self.bs2 = Bs2Controller()
+        # BS2 temp-curve state (auto mode)
+        self.bs2_g1_default = 1700   # last known non-zero gear1 speed (restore target after off-slot)
+        self.bs2_curve_state = None  # {"band": int, "action": str, "last_change": float}
+        # BS2 auto-reconnect state
+        self.bs2_manual_off = False  # user pressed «Отключить» → suppress auto-rescan
+        self._bs2_last_scan = 0.0
+        self._bs2_auto_stop_flag = False  # thread-safe mirror of bs2_auto_stop_var (D-Bus thread)
+        self.bs2_last_gear = None  # last gear the device was commanded to (survives reconnect)
+        self._fan_temp_cache = None  # (cpu_t, gpu_t, ts) published by the fan thread every ~1 s
 
         self.running = True
         self.is_11th_gen = False
@@ -706,6 +908,8 @@ class NotebookControlApp:
 
         # Start background tasks
         self.start_fan_thread()
+        self.start_bs2_poll()
+        self.start_bs2_sleep_hook()
 
         # Start brightness sync timer
         self.start_brightness_sync()
@@ -725,6 +929,10 @@ class NotebookControlApp:
             self.root.after(700, self.start_kb_auto_off)
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        # Auto-stop on PC shutdown: logind sends SIGTERM/SIGINT to session processes
+        signal.signal(signal.SIGTERM, self._bs2_auto_stop_handler)
+        signal.signal(signal.SIGINT, self._bs2_auto_stop_handler)
 
     def apply_on_startup(self):
         """Apply settings on startup based on checkboxes"""
@@ -778,6 +986,11 @@ class NotebookControlApp:
         self.kb_frame = ttk.Frame(self.notebook)
         self.notebook.add(self.kb_frame, text="  Keyboard Backlight  ")
         self.create_keyboard_tab()
+
+        # Tab 4: Flydigi BS2 Cooler (BT HID)
+        self.bs2_frame = ttk.Frame(self.notebook)
+        self.notebook.add(self.bs2_frame, text="  BS2 BT Cooling pad  ")
+        self.create_bs2_tab()
 
         # Status bar
         self.status_var = tk.StringVar(value="Ready")
@@ -965,6 +1178,12 @@ class NotebookControlApp:
         auto_frame.pack(fill=tk.X, pady=5)
 
         ttk.Checkbutton(auto_frame, text="Управление по кривой", variable=self.fan_vars['auto_control'], command=self.toggle_auto).pack(anchor=tk.W, padx=5, pady=2)
+
+        limit_row = ttk.Frame(auto_frame)
+        limit_row.pack(fill=tk.X, padx=5, pady=2)
+        ttk.Checkbutton(limit_row, text="Не менять скорость выше", variable=self.fan_vars['temp_limit_on']).pack(side=tk.LEFT)
+        ttk.Spinbox(limit_row, from_=50, to=100, width=4, textvariable=self.fan_vars['temp_limit_value']).pack(side=tk.LEFT, padx=3)
+        ttk.Label(limit_row, text="°C").pack(side=tk.LEFT)
 
         mode_frame = ttk.Frame(auto_frame)
         mode_frame.pack(fill=tk.X, padx=5, pady=2)
@@ -2030,6 +2249,22 @@ class NotebookControlApp:
             if 'fan_curve_gpu' in s:
                 self.fan_curve_gpu = FanCurve(s['fan_curve_gpu'])
 
+            # Shared temperature limit + BS2 cooling pad curve settings
+            if 'temp_limit_on' in s:
+                self.fan_vars['temp_limit_on'].set(bool(s['temp_limit_on']))
+            if 'temp_limit_value' in s:
+                self.fan_vars['temp_limit_value'].set(int(s['temp_limit_value']))
+            if 'bs2_auto' in s:
+                self.bs2_auto_var.set(bool(s['bs2_auto']))
+            if 'bs2_thresholds' in s:
+                for v, t in zip(self.bs2_t_vars, s['bs2_thresholds']):
+                    v.set(int(t))
+            if 'bs2_actions' in s:
+                for a, act in zip(self.bs2_band_actions, s['bs2_actions']):
+                    a.set(str(act))
+            if 'bs2_auto_stop' in s:
+                self.bs2_auto_stop_var.set(bool(s['bs2_auto_stop']))
+
             self.show_curve_view()
 
             if hasattr(self, 'color_preview'):
@@ -2065,6 +2300,14 @@ class NotebookControlApp:
             'kb_control_brightness': self.kb_vars['control_brightness'].get(),
             'kb_fade_enabled': self.kb_vars['fade_enabled'].get(),
             'kb_fade_duration': self.kb_vars['fade_duration'].get(),
+            # Shared temperature limit (Fan Control + BS2 curve)
+            'temp_limit_on': self.fan_vars['temp_limit_on'].get(),
+            'temp_limit_value': self.fan_vars['temp_limit_value'].get(),
+            # BS2 cooling pad curve settings
+            'bs2_auto': self.bs2_auto_var.get(),
+            'bs2_thresholds': [v.get() for v in self.bs2_t_vars],
+            'bs2_actions': [a.get() for a in self.bs2_band_actions],
+            'bs2_auto_stop': self.bs2_auto_stop_var.get(),
         }
 
         with open(SETTINGS_FILE, 'w') as f:
@@ -2078,35 +2321,618 @@ class NotebookControlApp:
                 try:
                     cpu_speed, cpu_temp = self.fan_controller.get_fan_info(0)
                     gpu_speed, gpu_temp = self.fan_controller.get_fan_info(1)
+                    self._fan_temp_cache = (cpu_temp, gpu_temp, time.time())
 
                     self.fan_labels[0].config(text=f"{cpu_speed}% @ {cpu_temp}°C")
                     self.fan_labels[1].config(text=f"{gpu_speed}% @ {gpu_temp}°C")
 
                     if self.fan_vars['auto_control'].get():
-                        if self.fan_vars['curve_mode'].get() == 0:
-                            max_temp = max(cpu_temp, gpu_temp)
-                            speed = self.fan_curve_common.get_speed(max_temp)
-                            for i in range(2):
-                                self.fan_controller.set_fan_speed(i, speed)
-                        else:
-                            cpu_speed = self.fan_curve_cpu.get_speed(cpu_temp)
-                            gpu_speed = self.fan_curve_gpu.get_speed(gpu_temp)
-                            self.fan_controller.set_fan_speed(0, cpu_speed)
-                            self.fan_controller.set_fan_speed(1, gpu_speed)
+                        max_temp = max(cpu_temp, gpu_temp)
+                        # Temp limit: above the limit keep the current speed (CPU spikes ignored)
+                        frozen = (self.fan_vars['temp_limit_on'].get()
+                                  and max_temp > self.fan_vars['temp_limit_value'].get())
+                        if not frozen:
+                            if self.fan_vars['curve_mode'].get() == 0:
+                                speed = self.fan_curve_common.get_speed(max_temp)
+                                for i in range(2):
+                                    self.fan_controller.set_fan_speed(i, speed)
+                            else:
+                                cpu_speed = self.fan_curve_cpu.get_speed(cpu_temp)
+                                gpu_speed = self.fan_curve_gpu.get_speed(gpu_temp)
+                                self.fan_controller.set_fan_speed(0, cpu_speed)
+                                self.fan_controller.set_fan_speed(1, gpu_speed)
                 except:
                     pass
                 time.sleep(1)
 
         threading.Thread(target=loop, daemon=True).start()
 
+    # ===================== BS2 COOLER TAB =====================
+
+    def create_bs2_tab(self):
+        left = ttk.Frame(self.bs2_frame)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5, pady=5)
+
+        conn_frame = ttk.LabelFrame(left, text="Подключение")
+        conn_frame.pack(fill=tk.X, pady=5)
+        row = ttk.Frame(conn_frame)
+        row.pack(fill=tk.X, padx=5, pady=2)
+        ttk.Label(row, text="Устройство:").pack(side=tk.LEFT)
+        self.bs2_dev_var = tk.StringVar(value="")
+        ttk.Entry(row, textvariable=self.bs2_dev_var, width=16).pack(side=tk.LEFT, padx=5)
+        ttk.Button(row, text="Найти", command=self.bs2_find).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row, text="Подключить", command=self.bs2_connect).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row, text="Отключить", command=self.bs2_disconnect).pack(side=tk.LEFT, padx=2)
+        self.bs2_conn_label = ttk.Label(conn_frame, text="Не подключено", foreground="red")
+        self.bs2_conn_label.pack(anchor=tk.W, padx=5, pady=2)
+
+        status_frame = ttk.LabelFrame(left, text="Состояние (heartbeat)")
+        status_frame.pack(fill=tk.X, pady=5)
+        self.bs2_status_labels = {}
+        for key, name in [("state", "Состояние"), ("real", "Об. обороты"), ("aim", "Целевые обороты"),
+                          ("runmode", "Режим"), ("ble", "BLE"), ("vbus", "VBUS")]:
+            f = ttk.Frame(status_frame)
+            f.pack(fill=tk.X, padx=5, pady=1)
+            ttk.Label(f, text=name + ":").pack(side=tk.LEFT)
+            self.bs2_status_labels[key] = ttk.Label(f, text="--")
+            self.bs2_status_labels[key].pack(side=tk.RIGHT)
+
+        gear_frame = ttk.LabelFrame(left, text="Скорости передач (в устройстве)")
+        gear_frame.pack(fill=tk.X, pady=5)
+        self.bs2_gear_labels = {}
+        for g in (1, 2, 3):
+            f = ttk.Frame(gear_frame)
+            f.pack(fill=tk.X, padx=5, pady=1)
+            ttk.Label(f, text=f"Передача {g}:").pack(side=tk.LEFT)
+            self.bs2_gear_labels[g] = ttk.Label(f, text="---")
+            self.bs2_gear_labels[g].pack(side=tk.RIGHT)
+        ttk.Button(gear_frame, text="Считать", command=self.bs2_read_gears).pack(anchor=tk.W, padx=5, pady=3)
+
+        auto_frame = ttk.LabelFrame(left, text="Авто по кривой (температура ноутбука)")
+        auto_frame.pack(fill=tk.X, pady=5)
+        self.bs2_auto_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(auto_frame, text="Авто по кривой", variable=self.bs2_auto_var).pack(anchor=tk.W, padx=5, pady=2)
+
+        thr_row = ttk.Frame(auto_frame)
+        thr_row.pack(fill=tk.X, padx=5, pady=2)
+        ttk.Label(thr_row, text="Пороги, °C:").pack(side=tk.LEFT)
+        self.bs2_t_vars = [tk.IntVar(value=35), tk.IntVar(value=50), tk.IntVar(value=65)]
+        for v in self.bs2_t_vars:
+            ttk.Spinbox(thr_row, from_=20, to=95, width=4, textvariable=v).pack(side=tk.LEFT, padx=3)
+
+        act_row = ttk.Frame(auto_frame)
+        act_row.pack(fill=tk.X, padx=5, pady=2)
+        ttk.Label(act_row, text="Действия:").pack(side=tk.LEFT)
+        self.bs2_band_actions = [tk.StringVar(value=a) for a in ("Выкл", "G1", "G2", "G3")]
+        for v in self.bs2_band_actions:
+            ttk.Combobox(act_row, textvariable=v, values=["Выкл", "G1", "G2", "G3"],
+                         width=5, state="readonly").pack(side=tk.LEFT, padx=3)
+
+        lim_row = ttk.Frame(auto_frame)
+        lim_row.pack(fill=tk.X, padx=5, pady=2)
+        ttk.Checkbutton(lim_row, text="Игнор выше", variable=self.fan_vars['temp_limit_on']).pack(side=tk.LEFT)
+        ttk.Spinbox(lim_row, from_=50, to=100, width=4, textvariable=self.fan_vars['temp_limit_value']).pack(side=tk.LEFT, padx=3)
+        ttk.Label(lim_row, text="°C").pack(side=tk.LEFT)
+
+        curve_btns_row = ttk.Frame(auto_frame)
+        curve_btns_row.pack(fill=tk.X, padx=5, pady=2)
+        ttk.Button(curve_btns_row, text="Сохранить", command=self.bs2_save_settings).pack(side=tk.LEFT, padx=2)
+        ttk.Button(curve_btns_row, text="Сбросить", command=self.bs2_reset_curve).pack(side=tk.LEFT, padx=2)
+
+        self.bs2_curve_status = ttk.Label(auto_frame, text="Темп: -- | полоса: --")
+        self.bs2_curve_status.pack(anchor=tk.W, padx=5, pady=2)
+
+        right = ttk.Frame(self.bs2_frame)
+        right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=5, pady=5)
+
+        ctrl_frame = ttk.LabelFrame(right, text="Управление")
+        ctrl_frame.pack(fill=tk.X, pady=5)
+
+        gear_row = ttk.Frame(ctrl_frame)
+        gear_row.pack(fill=tk.X, padx=5, pady=2)
+        ttk.Label(gear_row, text="Переключить передачу:").pack(side=tk.LEFT)
+        for g in (1, 2, 3):
+            ttk.Button(gear_row, text=f"G{g}", width=4,
+                       command=lambda gg=g: self.bs2_switch_gear(gg)).pack(side=tk.LEFT, padx=2)
+
+        speed_row = ttk.Frame(ctrl_frame)
+        speed_row.pack(fill=tk.X, padx=5, pady=2)
+        ttk.Label(speed_row, text="Обороты:").pack(side=tk.LEFT)
+        self.bs2_speed_label = ttk.Label(speed_row, text="1700", width=6)
+        self.bs2_speed_label.pack(side=tk.RIGHT)
+        self.bs2_speed_var = tk.IntVar(value=1700)
+        ttk.Scale(speed_row, from_=0, to=3000, variable=self.bs2_speed_var, orient=tk.HORIZONTAL,
+                  command=lambda v: self.bs2_speed_label.configure(text=str(int(float(v))))).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+
+        write_row = ttk.Frame(ctrl_frame)
+        write_row.pack(fill=tk.X, padx=5, pady=2)
+        ttk.Label(write_row, text="Записать в передачу:").pack(side=tk.LEFT)
+        self.bs2_write_gear_var = tk.IntVar(value=1)
+        ttk.Combobox(write_row, textvariable=self.bs2_write_gear_var, values=[1, 2, 3],
+                     width=3, state="readonly").pack(side=tk.LEFT, padx=5)
+
+        btn_row = ttk.Frame(ctrl_frame)
+        btn_row.pack(fill=tk.X, padx=5, pady=2)
+        ttk.Button(btn_row, text="Записать скорость", command=self.bs2_write_speed).pack(side=tk.LEFT, padx=2)
+        ttk.Button(btn_row, text="Стоп (запись 0)", command=self.bs2_stop).pack(side=tk.LEFT, padx=10)
+
+        power_row = ttk.Frame(ctrl_frame)
+        power_row.pack(fill=tk.X, padx=5, pady=5)
+        ttk.Button(power_row, text="Выкл (сброс)", command=self.bs2_reset).pack(side=tk.LEFT, padx=2)
+
+        auto_stop_frame = ttk.LabelFrame(right, text="Авто-стоп")
+        auto_stop_frame.pack(fill=tk.X, pady=5)
+        self.bs2_auto_stop_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(auto_stop_frame,
+                        text="Останавливать подставку при выключении, сне и гибернации",
+                        variable=self.bs2_auto_stop_var).pack(anchor=tk.W, padx=5, pady=2)
+        self._bs2_auto_stop_flag = bool(self.bs2_auto_stop_var.get())
+        self.bs2_auto_stop_var.trace_add("write", self._bs2_auto_stop_mirror)
+        as_btn_row = ttk.Frame(auto_stop_frame)
+        as_btn_row.pack(fill=tk.X, padx=5, pady=(0, 4))
+        ttk.Button(as_btn_row, text="Сохранить", command=self.bs2_save_settings).pack(side=tk.LEFT)
+
+        log_frame = ttk.LabelFrame(right, text="Журнал")
+        log_frame.pack(fill=tk.BOTH, expand=True, pady=5)
+        self.bs2_log = scrolledtext.ScrolledText(log_frame, height=12, state=tk.DISABLED)
+        self.bs2_log.pack(fill=tk.BOTH, expand=True, padx=3, pady=3)
+
+    def bs2_log_add(self, text):
+        self.bs2_log.configure(state=tk.NORMAL)
+        self.bs2_log.insert(tk.END, f"[{time.strftime('%H:%M:%S')}] {text}\n")
+        lines = int(self.bs2_log.index('end-1c').split('.')[0])
+        if lines > 500:
+            self.bs2_log.delete('1.0', f'{lines - 400}.0')
+        self.bs2_log.see(tk.END)
+        self.bs2_log.configure(state=tk.DISABLED)
+
+    def bs2_find(self):
+        dev = Bs2Controller.find_device()
+        if dev:
+            self.bs2_dev_var.set(dev)
+            self.bs2_log_add(f"Найдено: {dev}")
+        else:
+            self.bs2_log_add("BS2 не найден (BT выключен или не подключён)")
+
+    def bs2_connect(self):
+        dev = self.bs2_dev_var.get().strip() or None
+        if self.bs2.connect(dev):
+            self.bs2_manual_off = False
+            self.bs2_log_add(f"Подключено: {self.bs2.dev_path}")
+            self.bs2_read_gears()
+        else:
+            self.bs2_log_add("Не удалось подключиться (проверь BT и права на hidraw)")
+
+    def bs2_disconnect(self):
+        self.bs2.disconnect()
+        self.bs2_manual_off = True
+        self.bs2_log_add("Отключено (авто-переподключение выключено)")
+
+    def bs2_switch_gear(self, gear):
+        frame = self.bs2.set_device_gear(gear)
+        if frame:
+            self.bs2_last_gear = gear
+            self._bs2_manual_takeover("ручное переключение")
+            self.bs2_log_add(f"→ cmd8 переключение на передачу {gear} (без записи)")
+            self.status_var.set(f"BS2: передача {gear}")
+        else:
+            self.bs2_log_add("Ошибка: нет подключения")
+
+    def _bs2_auto_stop_mirror(self, *_args):
+        """Keep a plain-bool copy of the checkbox for the D-Bus sleep-hook thread
+        (tkinter vars are not safe to read from foreign threads)."""
+        try:
+            self._bs2_auto_stop_flag = bool(self.bs2_auto_stop_var.get())
+        except Exception:
+            pass
+
+    def start_bs2_sleep_hook(self):
+        """logind PrepareForSleep listener (system D-Bus, no systemd unit):
+        auto-stop on suspend/hibernate, same semantics as the SIGTERM shutdown handler.
+        Daemon thread with its own GLib main loop; graceful no-op without python-dbus/PyGObject."""
+        threading.Thread(target=self._bs2_sleep_hook_loop, daemon=True).start()
+
+    def _bs2_sleep_hook_loop(self):
+        try:
+            import dbus
+            import dbus.mainloop.glib
+            from gi.repository import GLib
+        except Exception:
+            self._bs2_log_event("Сон-хук недоступен (нет python-dbus/PyGObject) — только SIGTERM-выключение")
+            return
+        try:
+            dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+        except Exception:
+            pass
+        announced = False
+        while self.running:
+            try:
+                bus = dbus.SystemBus()
+                bus.add_signal_receiver(
+                    self._bs2_dbus_prepare_for_sleep,
+                    signal_name="PrepareForSleep",
+                    dbus_interface="org.freedesktop.login1.Manager",
+                    bus_name="org.freedesktop.login1",
+                    path="/org/freedesktop/login1")
+                if not announced:
+                    self._bs2_log_event("Сон-хук: подписка на logind PrepareForSleep активна")
+                    announced = True
+                GLib.MainLoop().run()      # blocks; dispatches signals
+            except Exception:
+                pass
+            if self.running:
+                time.sleep(5)              # reconnect after a bus failure
+
+    def _bs2_dbus_prepare_for_sleep(self, going_to_sleep):
+        """PrepareForSleep signal (GLib thread): NO tkinter calls — raw os.write only.
+        true = system is preparing to suspend/hibernate (before freeze/image write)."""
+        try:
+            if not going_to_sleep:
+                self._bs2_log_event("[sleep-hook] пробуждение, сброс таймера рескана")
+                self._bs2_last_scan = 0.0   # wake: rescan on next poll tick (not wait <=5 s)
+                return
+            if self._bs2_auto_stop_flag and self.bs2.connected and self.bs2.fd is not None:
+                self._bs2_log_event("[sleep-hook] авто-стоп перед сном")
+                os.write(self.bs2.fd,
+                         bytes([Bs2Controller.OUT_REPORT_ID])
+                         + Bs2Controller.build_frame(38, bytes([0, 0, 0])))
+                self._bs2_log_event("Авто-стоп: сон/гибернация — записан стоп (передача 1 = 0)")
+        except Exception:
+            pass
+
+    def _bs2_log_event(self, text):
+        """Thread-safe log: queue an event; the poll loop renders it in the main thread."""
+        try:
+            self.bs2._push({"type": "log", "text": text})
+        except Exception:
+            pass
+
+    def bs2_schedule_slot_refresh(self):
+        """Slot-cache freshness: re-read gear speeds (cmd 39) shortly after every cmd 38 write."""
+        try:
+            self.root.after(700, self.bs2_read_gears)
+        except Exception:
+            pass
+
+    def _bs2_manual_takeover(self, why):
+        """Manual gear/speed control turns the auto curve OFF (the curve would otherwise
+        override the user's decision within ~1 s). Persistence saves the unchecked state."""
+        if self.bs2_auto_var.get():
+            self.bs2_auto_var.set(False)
+            self.bs2_log_add(f"Авто-кривая выключена — {why}")
+
+    def bs2_write_speed(self):
+        gear = self.bs2_write_gear_var.get()
+        speed = self.bs2_speed_var.get()
+        frame = self.bs2.set_fan_mode(gear, speed)
+        if frame:
+            self.bs2_last_gear = gear
+            self._bs2_manual_takeover("ручная запись скорости")
+            self.bs2_log_add(f"→ cmd38 ЗАПИСЬ: передача {gear} = {speed} об/мин")
+            self.status_var.set(f"BS2: передача {gear} записана = {speed} об/мин")
+            self.bs2_schedule_slot_refresh()
+        else:
+            self.bs2_log_add("Ошибка отправки (нет подключения)")
+
+    def bs2_stop(self):
+        gear = self.bs2_write_gear_var.get()
+        frame = self.bs2.set_fan_mode(gear, 0)
+        if frame:
+            self.bs2_last_gear = gear
+            self._bs2_manual_takeover("ручной стоп")
+            self.bs2_log_add(f"→ cmd38 СТОП: запись 0 в передачу {gear}")
+            self.status_var.set(f"BS2: стоп (в передачу {gear} записан 0)")
+            self.bs2_schedule_slot_refresh()
+        else:
+            self.bs2_log_add("Ошибка отправки (нет подключения)")
+
+    def bs2_reset(self):
+        if not messagebox.askyesno("Выкл (сброс)",
+                                   "Подставка сбросится к заводским настройкам и выключится.\n"
+                                   "После этого включится только физической кнопкой питания.\n\n"
+                                   "(В официальном приложении «выкл» делает то же самое — сброс.)"):
+            return
+        frame = self.bs2.factory_reset()
+        if frame:
+            self.bs2_log_add("→ cmd6 FACTORY RESET (выкл)")
+            self.status_var.set("BS2: сброс отправлен — включите физической кнопкой питания")
+        else:
+            self.bs2_log_add("Ошибка: нет подключения")
+
+    def bs2_save_settings(self):
+        self.save_settings()
+        self.status_var.set("BS2: настройки сохранены")
+        self.bs2_log_add("Настройки сохранены")
+
+    def _bs2_auto_stop_handler(self, signum, frame):
+        """SIGTERM/SIGINT (shutdown): if «Авто-стоп» ON — write 0 into gear-1 slot
+        (cmd 38 [0,0]) through the open hidraw fd, save settings, exit.
+        Minimal handler: raw os.write only (no locks, no tkinter widget calls)."""
+        try:
+            if self.bs2_auto_stop_var.get() and self.bs2.connected and self.bs2.fd is not None:
+                os.write(self.bs2.fd,
+                         bytes([Bs2Controller.OUT_REPORT_ID])
+                         + Bs2Controller.build_frame(38, bytes([0, 0, 0])))
+        except Exception:
+            pass
+        try:
+            self.save_settings()
+        except Exception:
+            pass
+        os._exit(0)
+
+    def bs2_reset_curve(self):
+        for v, d in zip(self.bs2_t_vars, (35, 50, 65)):
+            v.set(d)
+        for a, d in zip(self.bs2_band_actions, ("Выкл", "G1", "G2", "G3")):
+            a.set(d)
+        self.fan_vars['temp_limit_on'].set(True)
+        self.fan_vars['temp_limit_value'].set(90)
+        self.status_var.set("BS2: кривая сброшена к умолчанию — не забудьте «Сохранить»")
+        self.bs2_log_add("Кривая сброшена к значениям по умолчанию (35/50/65 °C, лимит 90 °C)")
+
+    def bs2_read_gears(self):
+        frame = self.bs2.get_gear_speeds()
+        if frame:
+            self.bs2_log_add("→ cmd39 чтение скоростей передач")
+        else:
+            self.bs2_log_add("Ошибка: нет подключения")
+
+    def start_bs2_poll(self):
+        dev = Bs2Controller.find_device()
+        if dev:
+            self.bs2_dev_var.set(dev)
+            self.bs2.connect(dev)
+        self._bs2_poll_count = 0
+        self.bs2_poll()
+
+    BS2_RESCAN_SEC = 5   # auto-reconnect: hidraw rescan interval while disconnected
+
+    def _bs2_auto_reconnect(self):
+        """Auto-rescan /dev/hidraw* and reconnect when the link is lost (e.g. after sleep:
+        BT reconnect creates a NEW hidraw node, path changes). Suppressed after a manual
+        «Отключить». A stale fd self-heals too: reader/send OSError → connected=False."""
+        if self.bs2.connected or self.bs2_manual_off:
+            return
+        now = time.time()
+        if now - self._bs2_last_scan < self.BS2_RESCAN_SEC:
+            return
+        self._bs2_last_scan = now
+        dev = Bs2Controller.find_device()
+        if dev and dev != self.bs2.dev_path:
+            if self.bs2.connect(dev):
+                self.bs2_manual_off = False
+                self.bs2_log_add(f"[reconnect] подключено к {dev}")
+                self.bs2_read_gears()
+                # re-sync device state after the cmd 39 slot read lands (~fresh gear_speeds)
+                self.root.after(900, self.bs2_on_reconnected)
+
+    def bs2_on_reconnected(self):
+        """Re-sync the device after (re)connect — esp. after sleep, when the sleep hook left it
+        stopped (gear-1 slot = 0, device switched to gear 1). Scheduled ~900 ms after
+        auto-reconnect so the cmd 39 slot read has landed (fresh gear_speeds)."""
+        self.bs2_log_add("[re-sync] сброс состояния кривой")
+        self.bs2_curve_state = None            # next curve evaluation is unconditional
+        if self.bs2_auto_var.get():
+            # curve ON: wait for EC temps to stabilise after wake (first ~2-3 s after resume
+            # the EC reports stale/transient values — e.g. 64°C instead of the real 48°C),
+            # then apply the current band ONCE (st=None → no hysteresis/dwell). Non-blocking:
+            # root.after chain, max ~3.2 s. The curve owns slot 1 (G1 heals it, Выкл keeps 0).
+            self._bs2_resync_temps = []
+            self._bs2_resync_try(0)
+            return
+        # curve OFF: nothing else touches the zeroed slot 1 — restore last gear + heal.
+        g = self.bs2_last_gear
+        if g is None:
+            self.bs2_log_add("Восстановление: передача до сна неизвестна — выставьте вручную")
+            return
+        if self.bs2.gear_speeds.get(1, 0) == 0 and self.bs2_g1_default > 0:
+            self.bs2.set_fan_mode(1, self.bs2_g1_default)   # heal slot 1 (lands on gear 1)
+            self.bs2_log_add(f"Восстановление слота G1 = {self.bs2_g1_default} об/мин")
+        if g != 1:
+            self.bs2.set_device_gear(g)                     # switch to the pre-sleep gear
+            self.bs2_log_add(f"Восстановление после сна: передача {g}")
+        self.bs2_schedule_slot_refresh()
+
+    BS2_RESYNC_MAX_TRIES = 8    # 8 × 400 ms ≈ 3.2 s cap for the post-wake temp stabilisation
+    BS2_RESYNC_STABLE_D = 2     # two consecutive max-temps within ±2°C = stable
+
+    def _bs2_resync_try(self, attempt):
+        """Non-blocking post-wake temperature stabilisation (curve-ON re-sync path).
+        The EC reports stale/transient temps for the first seconds after resume; we wait
+        for two consecutive readings within ±BS2_RESYNC_STABLE_D, then apply the curve once.
+        On timeout — apply with whatever we have (the normal 3 s tick self-corrects)."""
+        if not self.running or not self.bs2.connected:
+            return
+        temps = []
+        try:
+            _, cpu_t = self.fan_controller.get_fan_info(0)
+            _, gpu_t = self.fan_controller.get_fan_info(1)
+            temps = [t for t in (cpu_t, gpu_t) if t and t > 0]
+        except Exception:
+            pass
+        if temps:
+            hist = self._bs2_resync_temps
+            hist.append(max(temps))
+            stable = len(hist) >= 2 and abs(hist[-1] - hist[-2]) <= self.BS2_RESYNC_STABLE_D
+            if stable or attempt >= self.BS2_RESYNC_MAX_TRIES - 1:
+                self.bs2_log_add(f"[re-sync] темп {hist[-1]}°C "
+                                 f"({len(hist)} чт., {'стабильно' if stable else 'таймаут'}) — применяю кривую")
+                self.bs2_curve_tick()
+                return
+        if attempt < self.BS2_RESYNC_MAX_TRIES - 1:
+            self.root.after(400, self._bs2_resync_try, attempt + 1)
+        else:
+            self.bs2_log_add("[re-sync] нет данных о темпе, применяю кривую")
+            self.bs2_curve_tick()
+
+    def _bs2_update_temp_label(self):
+        """Live temp display for the BS2 tab from the fan thread's cache (EC read every ~1 s
+        there) — no extra ioctl, updates every 300 ms poll; fixes «темп висит на старом».
+        The band part comes from the curve state (if any)."""
+        cache = getattr(self, "_fan_temp_cache", None)
+        if not cache or time.time() - cache[2] > 3:
+            return
+        temps = [t for t in (cache[0], cache[1]) if t and t > 0]
+        if not temps:
+            return
+        band_txt = "--"
+        st = self.bs2_curve_state
+        if st is not None and st.get("band") is not None:
+            try:
+                band_txt = self.bs2_band_actions[st["band"]].get()
+            except Exception:
+                pass
+        self.bs2_curve_status.configure(text=f"Темп: {max(temps)}°C | {band_txt}")
+
+    def bs2_poll(self):
+        try:
+            for ev in self.bs2.drain_events():
+                self._bs2_handle_event(ev)
+            self._bs2_auto_reconnect()
+            self._bs2_update_temp_label()
+            if self.bs2.connected:
+                self.bs2_conn_label.configure(text=f"Подключено: {self.bs2.dev_path}", foreground="green")
+            else:
+                self.bs2_conn_label.configure(text="Не подключено", foreground="red")
+            self._bs2_poll_count += 1
+            # curve evaluation ~1/s (same cadence as Fan Control), from its temp cache
+            now = time.time()
+            if now - getattr(self, "_bs2_last_curve", 0) >= 1.0:
+                self._bs2_last_curve = now
+                self.bs2_curve_tick()
+        except Exception:
+            pass
+        if self.running:
+            self._bs2_after_id = self.root.after(300, self.bs2_poll)
+
+    # ---- BS2 temperature curve (auto mode) ----
+    # Bands: temp < T1 -> action0; T1..T2 -> action1; T2..T3 -> action2; >= T3 -> action3.
+    # Above the shared temp limit (Fan Control setting) -> ignore (keep current band).
+    # Hysteresis +-3 C + min dwell 30 s; commands sent only on band change.
+
+    BS2_CURVE_HYST = 3
+    BS2_CURVE_DWELL = 10
+
+    def bs2_curve_tick(self):
+        if not self.bs2_auto_var.get():
+            self.bs2_curve_state = None
+            return
+        if not self.bs2.connected:
+            return
+        # temps from the fan thread's cache (EC read every ~1 s there — same source/cadence
+        # as the Fan Control tab, no extra ioctl); fall back to a direct read if stale/empty
+        cpu_t = gpu_t = None
+        cache = getattr(self, "_fan_temp_cache", None)
+        if cache and time.time() - cache[2] <= 3 and (cache[0] or cache[1]):
+            cpu_t, gpu_t = cache[0], cache[1]
+        if cpu_t is None:
+            try:
+                _, cpu_t = self.fan_controller.get_fan_info(0)
+                _, gpu_t = self.fan_controller.get_fan_info(1)
+            except Exception:
+                return
+        temps = [t for t in (cpu_t, gpu_t) if t and t > 0]
+        if not temps:
+            self.bs2_curve_status.configure(text="Темп: нет данных")
+            return
+        temp = max(temps)
+        if self.fan_vars['temp_limit_on'].get() and temp > self.fan_vars['temp_limit_value'].get():
+            self.bs2_curve_status.configure(text=f"Темп: {temp}°C — выше лимита, игнор")
+            return
+        t1, t2, t3 = (v.get() for v in self.bs2_t_vars)
+        actions = [a.get() for a in self.bs2_band_actions]
+        if temp < t1:
+            band = 0
+        elif temp < t2:
+            band = 1
+        elif temp < t3:
+            band = 2
+        else:
+            band = 3
+        st = self.bs2_curve_state
+        if st is None:
+            self.bs2_log_add(f"[curve] ст=None, применяю полосу {band} ({actions[band]}) при {temp}°C")
+            self.bs2_apply_curve_action(band, actions[band], temp)
+            return
+        if band == st["band"]:
+            self.bs2_curve_status.configure(text=f"Темп: {temp}°C | {actions[st['band']]}")
+            return
+        bounds = [(-10 ** 9, t1), (t1, t2), (t2, t3), (t3, 10 ** 9)]
+        cb_lo, cb_hi = bounds[st["band"]]
+        if band > st["band"] and temp < cb_hi + self.BS2_CURVE_HYST:
+            return  # hysteresis: not hot enough yet
+        if band < st["band"] and temp > cb_lo - self.BS2_CURVE_HYST:
+            return  # hysteresis: not cool enough yet
+        if time.time() - st.get("last_change", 0) < self.BS2_CURVE_DWELL:
+            return  # dwell: too soon to switch again
+        self.bs2_apply_curve_action(band, actions[band], temp)
+
+    def bs2_apply_curve_action(self, band, action, temp):
+        g1 = self.bs2.gear_speeds.get(1) or self.bs2_g1_default
+        if action == "Выкл":
+            frame = self.bs2.set_fan_mode(1, 0)   # off-slot: write 0 into gear 1
+            desc = "ВЫКЛ (запись 0 в передачу 1)"
+        elif action == "G1":
+            frame = self.bs2.set_fan_mode(1, g1)  # restore gear 1 speed + switch
+            desc = f"G1 ({g1} об/мин)"
+        elif action == "G2":
+            frame = self.bs2.set_device_gear(2)
+            desc = "G2 (переключение)"
+        elif action == "G3":
+            frame = self.bs2.set_device_gear(3)
+            desc = "G3 (переключение)"
+        else:
+            return
+        if frame is None:
+            self.bs2_log_add("Кривая: ошибка отправки (нет подключения)")
+            return
+        self.bs2_last_gear = {"Выкл": 1, "G1": 1, "G2": 2, "G3": 3}.get(action)
+        if action in ("Выкл", "G1"):
+            self.bs2_schedule_slot_refresh()   # cmd 38 write → refresh slot cache
+        self.bs2_curve_state = {"band": band, "action": action, "last_change": time.time()}
+        self.bs2_log_add(f"Кривая: {temp}°C → {desc}")
+        self.bs2_curve_status.configure(text=f"Темп: {temp}°C | {action}")
+
+    def _bs2_handle_event(self, ev):
+        t = ev.get("type")
+        if t == "heartbeat":
+            state = "ВЫКЛ (isShutdown)" if ev["isShutdown"] else "ВКЛ"
+            self.bs2_status_labels["state"].configure(text=state)
+            self.bs2_status_labels["real"].configure(text=str(ev["realSpeed"]))
+            self.bs2_status_labels["aim"].configure(text=str(ev["aimSpeed"]))
+            self.bs2_status_labels["runmode"].configure(text=str(ev["runMode"]))
+            self.bs2_status_labels["ble"].configure(text="да" if ev["bleConnected"] else "нет")
+            self.bs2_status_labels["vbus"].configure(text=str(ev["vbusStatus"]))
+        elif t == "gear_speeds":
+            for g in (1, 2, 3):
+                self.bs2_gear_labels[g].configure(text=str(ev[f"gear{g}"]))
+            if ev.get("gear1", 0) > 0:
+                self.bs2_g1_default = ev["gear1"]   # restore target for curve "G1"/off-slot
+            self.bs2_log_add(f"Скорости передач: G1={ev['gear1']} G2={ev['gear2']} G3={ev['gear3']}")
+        elif t == "ack":
+            self.bs2_log_add(f"ACK cmd{ev['cmd']}: {'OK' if ev['ok'] else 'FAIL'}")
+        elif t == "log":
+            self.bs2_log_add(ev.get("text", ""))
+        elif t == "disconnected":
+            self.bs2_log_add("Соединение с BS2 потеряно")
+
     def on_close(self):
         self.running = False
         self.auto_off_thread_running = False
         self.fade_thread_running = False
+        try:
+            self.root.after_cancel(self._bs2_after_id)
+        except Exception:
+            pass
         self.save_settings()
 
         if self.kb_monitor:
             self.kb_monitor.stop()
+
+        if getattr(self, 'bs2', None):
+            self.bs2.disconnect()
 
         if self.fan_controller:
             try:
